@@ -922,6 +922,7 @@ html:not([data-theme="dark"]) .m-ti{letter-spacing:-.2px}
   </div></div>
   <div class="mg3" id="d-m3"></div>
   <div class="mg" id="d-m2"></div>
+  <div class="card"><div class="card-hd"><span class="card-ti"><i class="fa-solid fa-magnifying-glass" style="color:var(--red)"></i>Missing Items</span><strong id="d-miss-n" style="font-size:13px">…</strong></div><div id="d-miss"></div></div>
   <div class="card"><div class="card-hd"><span class="card-ti"><i class="fa-solid fa-chart-line" style="color:var(--br)"></i>Sales vs Purchases</span></div><div style="padding:14px"><canvas id="d-chart" height="120"></canvas></div></div>
   <div class="card"><div class="card-hd"><span class="card-ti"><i class="fa-solid fa-scale-balanced" style="color:var(--br)"></i>Balance Sheet</span></div><div class="card-bd" id="d-bs"></div></div>
   <div class="card"><div class="card-hd"><span class="card-ti"><i class="fa-solid fa-hand-holding-dollar" style="color:var(--red)"></i>Accounts Receivable</span><strong id="d-ar-tot" style="color:var(--red)">RM 0.00</strong></div><div id="d-ar"></div></div>
@@ -1993,6 +1994,66 @@ function rDash(){
   // Stock on hand
   const tracked=S.prices.filter(p=>p.track_stock);
   $('d-stock').innerHTML=tracked.length?tracked.map(p=>`<div class="tx"><div class="tx-l"><div class="tx-nm">${esc(p.name)}</div><div class="tx-sb">${esc(p.category||'—')}</div></div><div style="text-align:right"><div class="tx-am ${p.stock_qty<=0?'r':'o'}">${p.stock_qty??0} ${esc(p.unit||'')}</div></div></div>`).join(''):'<div class="empty" style="padding:16px"><i class="fa-solid fa-box-open"></i><p>No items tracked yet. Enable "Track stock" on an item in Prices.</p></div>';
+  rMiss();
+}
+
+// ── MISSING ITEMS (dashboard) ──
+// Cross-checks the books against independent signals so a forgotten entry shows up.
+function navTo(id){gp(id,[...document.querySelectorAll('.nb')].find(b=>(b.getAttribute('onclick')||'').includes("'"+id+"'")));}
+function missOpenBank(m){navTo('fin');if(m)BK.m=m;setTimeout(()=>finTabGo('bk',[...document.querySelectorAll('#page-fin>.tabs .tab')].find(b=>(b.getAttribute('onclick')||'').includes("'bk'"))),60);}
+function missOpenRecon(d){navTo('rep');setTimeout(()=>{if($('rc-date')){$('rc-date').value=d;rRecon();$('rc-date').scrollIntoView({behavior:'smooth',block:'center'});}},80);}
+function missOpenSales(){navTo('sales');setTimeout(()=>stab('hist',document.querySelectorAll('#page-sales .tab')[1]),60);}
+function missOpenPurch(){navTo('purch');setTimeout(()=>ptab('hist',document.querySelectorAll('#page-purch .tab')[1]),60);}
+function missData(){
+  const f=S.dFrom||fom(),t=S.dTo||today(),td=today(),inR=d=>d&&d>=f&&d<=t;
+  const out=[];
+  // 1. Bank lines with no matching entry
+  if(BK.loaded){
+    const bl=BK.txns.filter(x=>inR(x.txn_date));
+    const un=bl.filter(x=>!x.match_type);
+    if(!bl.length&&f<=td)out.push({lvl:'warn',ic:'fa-building-columns',ti:'No bank statement imported for this period',sb:'Import it in Accounts → Bank so unmatched lines can be checked',go:`missOpenBank('${t.slice(0,7)}')`});
+    else if(un.length){const o=un.reduce((a,x)=>a+x.debit,0),i=un.reduce((a,x)=>a+x.credit,0);
+      out.push({lvl:'bad',n:un.length,ic:'fa-building-columns',ti:'Bank lines not matched',sb:(o?'Out RM '+fmt(o):'')+(o&&i?' · ':'')+(i?'In RM '+fmt(i):'')+' — each one is a purchase, sale or payment not recorded',go:`missOpenBank('${un[0].txn_date.slice(0,7)}')`});}
+  }
+  // 2. Bought but not sold that day (not marked as stock) → sale probably not keyed in
+  const days=[...new Set(S.purch.filter(p=>inR(p.entry_date)).map(p=>p.entry_date))].sort();
+  const unsoldDays=[];let unsoldN=0;
+  days.forEach(d=>{const n=reconData(d).filter(r=>r.bought>0&&r.sold===0&&!(r.pid&&isMarked(d,r.pid))).length;if(n){unsoldDays.push(d);unsoldN+=n;}});
+  if(unsoldN)out.push({lvl:'bad',n:unsoldN,ic:'fa-box-open',ti:'Bought but not sold',sb:'On '+unsoldDays.slice(0,4).map(fmtDS).join(', ')+(unsoldDays.length>4?' +'+(unsoldDays.length-4)+' more days':'')+' — sale missing, or mark as stock',go:`missOpenRecon('${unsoldDays[0]}')`});
+  // 3. Invoice number gaps
+  const grp={};
+  (S.invs||[]).forEach(i=>{const m=String(i.invoice_number||'').match(/^(.*?)(\d+)$/);if(!m)return;(grp[m[1]]=grp[m[1]]||[]).push({n:Number(m[2]),w:m[2].length,d:i.issue_date});});
+  const gaps=[];
+  Object.entries(grp).forEach(([pre,a])=>{a.sort((x,y)=>x.n-y.n);for(let k=1;k<a.length;k++){if(a[k].n-a[k-1].n>1&&inR(a[k].d)){for(let g=a[k-1].n+1;g<a[k].n&&gaps.length<50;g++)gaps.push(pre+String(g).padStart(a[k].w,'0'));}}});
+  if(gaps.length)out.push({lvl:'bad',n:gaps.length,ic:'fa-file-circle-exclamation',ti:'Invoice numbers skipped',sb:gaps.slice(0,5).join(', ')+(gaps.length>5?' …':'')+' — recorded elsewhere or deleted?',go:`navTo('inv')`});
+  // 4. Working days (Mon–Sat, before today) with nothing recorded
+  const has=new Set([...S.sales,...S.purch].map(x=>x.entry_date));const empty=[];
+  for(let c=new Date(f+'T00:00:00');ymd(c)<=t&&ymd(c)<td;c.setDate(c.getDate()+1)){if(c.getDay()!==0&&!has.has(ymd(c)))empty.push(ymd(c));}
+  if(empty.length)out.push({lvl:'warn',n:empty.length,ic:'fa-calendar-xmark',ti:'Days with no sales or purchases',sb:empty.slice(0,5).map(fmtDS).join(', ')+(empty.length>5?' …':'')+' (Sundays skipped) — closed, or not keyed in?',go:`missOpenSales()`});
+  // 5. Possible double entries
+  const dup=(list,who)=>{const c={};list.filter(x=>inR(x.entry_date)&&Number(x.amount)).forEach(x=>{const k=[x.entry_date,normNm(x[who]||''),Number(x.amount).toFixed(2)].join('|');c[k]=(c[k]||0)+1;});return Object.values(c).filter(v=>v>1).reduce((a,v)=>a+v-1,0);};
+  const dp=dup(S.purch,'supplier_name'),ds=dup(S.sales,'customer_name');
+  if(dp)out.push({lvl:'warn',n:dp,ic:'fa-clone',ti:'Possible double purchases',sb:'Same supplier, same day, same amount',go:`missOpenPurch()`});
+  if(ds)out.push({lvl:'warn',n:ds,ic:'fa-clone',ti:'Possible double sales',sb:'Same customer, same day, same amount',go:`missOpenSales()`});
+  // 6. Entries with no amount yet (price TBC)
+  const tbS=S.sales.filter(s=>inR(s.entry_date)&&!Number(s.amount)).length,tbP=S.purch.filter(p=>inR(p.entry_date)&&!Number(p.amount)).length;
+  if(tbS)out.push({lvl:'warn',n:tbS,ic:'fa-tag',ti:'Sales with no amount (TBC)',sb:'Fill in prices so totals and invoices are right',go:`missOpenSales()`});
+  if(tbP)out.push({lvl:'warn',n:tbP,ic:'fa-tag',ti:'Purchases with no amount (TBC)',sb:'Fill in costs so profit is right',go:`missOpenPurch()`});
+  // 7. Items not linked to a master product
+  const pI=new Set(S.purch.filter(p=>inR(p.entry_date)).map(p=>p.id)),sI=new Set(S.sales.filter(s=>inR(s.entry_date)).map(s=>s.id));
+  const um=new Set([...S.pItems.filter(i=>pI.has(i.purchase_id)),...S.sItems.filter(i=>sI.has(i.sale_id))].filter(i=>!i.product_id&&i.name).map(i=>normNm(i.name)));
+  if(um.size)out.push({lvl:'warn',n:um.size,ic:'fa-link-slash',ti:'Items not linked to a master product',sb:'Buy and sell names can\'t be tallied until linked',go:`openProdNames()`});
+  return out;
+}
+function rMiss(){
+  const el=$('d-miss');if(!el)return;
+  if(!BK.loaded&&!BK.err&&!BK._dashTry){BK._dashTry=true;bkLoad().then(()=>{BK._dashTry=false;if(BK.loaded)rMiss();});}
+  let rows=[];try{rows=missData();}catch(e){console.error(e);el.innerHTML='<div class="empty" style="padding:14px"><p>Could not run the checks.</p></div>';return;}
+  const bad=rows.filter(r=>r.lvl==='bad').reduce((a,r)=>a+(r.n||1),0);
+  $('d-miss-n').textContent=rows.length?(bad?bad+' to fix':rows.length+' to review'):'All clear';
+  $('d-miss-n').style.color=bad?'var(--red)':rows.length?'#D97706':'var(--grn)';
+  el.innerHTML=rows.length?rows.map(r=>`<div class="tx" style="cursor:pointer" onclick="${r.go}"><div class="tx-l" style="display:flex;gap:10px;align-items:flex-start;min-width:0"><i class="fa-solid ${r.ic}" style="margin-top:3px;width:16px;text-align:center;color:${r.lvl==='bad'?'var(--red)':'#D97706'}"></i><div style="min-width:0"><div class="tx-nm">${esc(r.ti)}</div><div class="tx-sb" style="white-space:normal">${esc(r.sb)}</div></div></div>${r.n?`<div style="flex-shrink:0;font-weight:800;font-size:15px;color:${r.lvl==='bad'?'var(--red)':'#D97706'}">${r.n}</div>`:'<i class="fa-solid fa-chevron-right" style="color:var(--t4)"></i>'}</div>`).join('')
+    :'<div class="empty" style="padding:16px"><i class="fa-solid fa-circle-check" style="color:var(--grn)"></i><p>Nothing missing for this period</p></div>';
 }
 
 // ── ITEM ROWS ──
