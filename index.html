@@ -2586,36 +2586,59 @@ async function mergeSales(date,cust){
   const keep=group[0], drop=group.slice(1);
   const allItems=group.flatMap(s=>getSI(s.id));
   const newTotal=group.reduce((t,s)=>t+Number(s.amount||0),0);
-  if(!confirm(`Merge ${group.length} records for ${cust} on ${fmtD(date)} into one?\n\nItems: ${allItems.length}\nTotal: RM ${fmt(newTotal)}\n\nTheir invoices will be combined into one as well.`))return;
+  // Invoices that belong to these sales: linked by sale, or same client + date.
+  const gIds=new Set(group.map(s=>String(s.id)));
+  const client=S.clients.find(cl=>cl.name===cust);
+  const invs=S.invs.filter(i=>(i.sale_id&&gIds.has(String(i.sale_id)))||(client&&i.client_id===client.id&&i.issue_date===date))
+                   .sort((a,b)=>(a.invoice_number||'').localeCompare(b.invoice_number||''));
+  const kInv=invs[0]||null, dInv=invs.slice(1);
+  const dIds=dInv.map(i=>i.id);
+  const movePays=(S.pays||[]).filter(p=>dIds.includes(p.invoice_id));
+  const moveCns=(S.cns||[]).filter(c=>c.invoice_id!=null&&dIds.map(String).includes(String(c.invoice_id)));
+  const payNote=movePays.length||moveCns.length
+    ?`\n\n${movePays.length} payment${movePays.length===1?'':'s'}${moveCns.length?` and ${moveCns.length} credit note${moveCns.length===1?'':'s'}`:''} will move to ${kInv?.invoice_number||'the kept invoice'}.`:'';
+  if(!confirm(`Merge ${group.length} records for ${cust} on ${fmtD(date)} into one?\n\nItems: ${allItems.length}\nTotal: RM ${fmt(newTotal)}\n\nTheir invoices will be combined into one as well.${payNote}`))return;
+  // Supabase reports problems in {error} instead of throwing, so check each step
+  // and stop before anything is deleted if an earlier step failed.
+  const run=async(q,what)=>{const{error}=await q;if(error)throw new Error(what+': '+error.message);};
   try{
     // move every line item onto the kept sale
     const ids=drop.flatMap(s=>getSI(s.id)).map(i=>i.id);
-    if(ids.length)await sb.from('sale_items').update({sale_id:keep.id}).in('id',ids);
+    if(ids.length)await run(sb.from('sale_items').update({sale_id:keep.id}).in('id',ids),'moving items');
+    // drafts made from a dropped sale now point at the kept one
+    const dropIds=drop.map(s=>s.id);
+    await run(sb.from('purchase_drafts').update({from_sale_id:keep.id}).in('from_sale_id',dropIds),'moving drafts');
     // rebuild notes + amount on the kept sale
     const desc=allItems.map(r=>`${mName(r)} x${r.qty}`).join(', ');
-    await sb.from('daily_sales').update({amount:newTotal,notes:desc.substring(0,400)}).eq('id',keep.id);
-    // combine the invoices for that client + date
-    const client=S.clients.find(cl=>cl.name===cust);
-    if(client){
-      const invs=S.invs.filter(i=>i.client_id===client.id&&i.issue_date===date)
-                       .sort((a,b)=>(a.invoice_number||'').localeCompare(b.invoice_number||''));
-      if(invs.length){
-        const kInv=invs[0], dInv=invs.slice(1);
-        if(dInv.length){
-          await sb.from('invoice_items').update({invoice_id:kInv.id}).in('invoice_id',dInv.map(i=>i.id));
-          await sb.from('invoice_payments').delete().in('invoice_id',dInv.map(i=>i.id));
-          await sb.from('invoices').delete().in('id',dInv.map(i=>i.id));
-        }
-        const tax=Number(kInv.tax_rate||0), ta=newTotal*(tax/100);
-        await sb.from('invoices').update({subtotal:newTotal,tax_amount:ta,total:newTotal+ta,sale_id:keep.id}).eq('id',kInv.id);
+    await run(sb.from('daily_sales').update({amount:newTotal,notes:desc.substring(0,400)}).eq('id',keep.id),'updating sale');
+    // combine the invoices
+    if(kInv){
+      if(dInv.length){
+        await run(sb.from('invoice_items').update({invoice_id:kInv.id}).in('invoice_id',dIds),'moving invoice lines');
+        // keep payments: move them to the kept invoice (same payment, so bank matches stay)
+        await run(sb.from('invoice_payments').update({invoice_id:kInv.id}).in('invoice_id',dIds),'moving payments');
+        if(moveCns.length)await run(sb.from('credit_notes').update({invoice_id:String(kInv.id)}).in('id',moveCns.map(c=>c.id)),'moving credit notes');
+        // only delete the old invoices once nothing is left on them
+        const{data:left,error:le}=await sb.from('invoice_payments').select('id').in('invoice_id',dIds);
+        if(le)throw new Error('checking payments: '+le.message);
+        if(left&&left.length)throw new Error('payments still on the old invoices, nothing deleted');
+        await run(sb.from('invoices').delete().in('id',dIds),'removing old invoices');
       }
+      const tax=Number(kInv.tax_rate||0), ta=newTotal*(tax/100), invTotal=newTotal+ta;
+      // status from every payment and credit now on the kept invoice
+      const paid=[...(kInv._pays||[]),...movePays].reduce((t,p)=>t+Number(p.amount||0),0);
+      const credit=(S.cns||[]).filter(c=>c.invoice_id!=null&&(String(c.invoice_id)===String(kInv.id)||dIds.map(String).includes(String(c.invoice_id)))).reduce((t,c)=>t+Number(c.total||0),0);
+      const got=paid+credit;
+      const upd={subtotal:newTotal,tax_amount:ta,total:invTotal,sale_id:keep.id};
+      if(got>0)upd.status=(got>=invTotal-0.005)?'paid':'partial';
+      await run(sb.from('invoices').update(upd).eq('id',kInv.id),'updating invoice');
     }
     // remove the now-empty duplicate sales
-    await sb.from('daily_sales').delete().in('id',drop.map(s=>s.id));
-    logAct('edit',`Merged ${group.length} sales: ${cust} ${date} — RM ${fmt(newTotal)}`);
+    await run(sb.from('daily_sales').delete().in('id',dropIds),'removing duplicate sales');
+    logAct('edit',`Merged ${group.length} sales: ${cust} ${date} — RM ${fmt(newTotal)}${movePays.length?` (${movePays.length} payment${movePays.length===1?'':'s'} moved to ${kInv.invoice_number})`:''}`);
     toast('Merged into one record','ok');
     await loadAll();rSH();
-  }catch(e){toast('Merge failed: '+e.message,'err');}
+  }catch(e){toast('Merge failed: '+e.message,'err');await loadAll();rSH();}
 }
 
 async function doSavePurch(){
@@ -3326,35 +3349,93 @@ function showBkpStatus(){
   else if(days<=7){el.innerHTML=`<i class="fa-solid fa-circle-check"></i> Last backup: ${days} day${days>1?'s':''} ago`;el.style.color='var(--t3)';}
   else{el.innerHTML=`<i class="fa-solid fa-triangle-exclamation"></i> Last backup: ${days} days ago — please backup now!`;el.style.color='var(--red)';}
 }
-function expBkp(){
-  // Export full Supabase data snapshot
-  const b={
-    version:'v6',
-    exportedAt:new Date().toISOString(),
-    appVersion:'v7.2',
-    sales:S.sales,
-    saleItems:S.sItems,
-    purchases:S.purch,
-    purchaseItems:S.pItems,
-    invoices:S.invs.map(i=>({...i,_pays:undefined})), // exclude runtime data
-    payments:S.pays,
-    expenses:S.exps,
-    drafts:S.drafts,
-    prices:S.prices,
-    customers:S.custs,
-    suppliers:S.sups,
-    clients:S.clients
-  };
-  const json=JSON.stringify(b,null,2);
-  const u=URL.createObjectURL(new Blob([json],{type:'application/json'}));
-  const a=document.createElement('a');
-  a.href=u;
-  a.download=`LeeAndTY_backup_${today()}.json`;
-  a.click();
-  URL.revokeObjectURL(u);
-  localStorage.setItem('lty_last_backup',new Date().toISOString());
-  showBkpStatus();
-  toast(`Backup saved — ${S.sales.length} sales, ${S.purch.length} purchases, ${S.prices.length} prices`,'ok');
+// ── BACKUP & RESTORE (v7.3) ──
+// Every table the app keeps, in the order a restore must write them
+// (parents before children). key = name inside the backup file.
+// Older backups (v6 / v18) used the same key names for the first 12 tables,
+// so they still restore.
+const BKP_TABLES=[
+  {key:'customers',       table:'market_customers',         cols:['id','name','phone','address','created_at','user_id']},
+  {key:'suppliers',       table:'suppliers',                cols:['id','name','phone','address','created_at','user_id']},
+  {key:'clients',         table:'clients',                  cols:['id','name','email','phone','address','created_at','user_id']},
+  {key:'prices',          table:'prices',                   cols:['id','user_id','name','unit','cost_price','sell_price','stock_qty','track_stock','default_supplier','active','updated_at','created_at','category','code']},
+  {key:'productAliases',  table:'product_aliases',          cols:['id','product_id','alias_raw','alias_norm','source','created_at']},
+  {key:'priceOverrides',  table:'customer_price_overrides', cols:['id','market_customer_id','product_id','sell_price','user_id','created_at','updated_at']},
+  {key:'reconMarks',      table:'recon_marks',              cols:['id','entry_date','product_id','mark','note','created_at']},
+  {key:'sales',           table:'daily_sales',              cols:['id','user_id','entry_date','customer_name','market_customer_id','amount','notes','created_at']},
+  {key:'saleItems',       table:'sale_items',               cols:['id','sale_id','name','uom','qty','unit_price','total','sort_order','product_id','cost_at_sale']},
+  {key:'purchases',       table:'daily_purchases',          cols:['id','user_id','entry_date','supplier_name','supplier_id','amount','category','description','receipt_type','notes','created_at']},
+  {key:'purchaseItems',   table:'purchase_items',           cols:['id','purchase_id','name','uom','qty','unit_price','total','sort_order','product_id']},
+  {key:'drafts',          table:'purchase_drafts',          cols:['id','user_id','name','uom','qty','notes','created_at','from_sale_id']},
+  {key:'invoices',        table:'invoices',                 cols:['id','user_id','client_id','invoice_number','status','issue_date','due_date','tax_rate','subtotal','tax_amount','total','notes','created_at','updated_at','sale_id']},
+  {key:'invoiceItems',    table:'invoice_items',            cols:['id','invoice_id','description','quantity','unit_price','sort_order','product_id']},
+  {key:'payments',        table:'invoice_payments',         cols:['id','invoice_id','payment_date','amount','notes','created_at','method']},
+  {key:'expenses',        table:'expenses',                 cols:['id','user_id','entry_date','category','description','amount','notes','created_at']},
+  {key:'creditNotes',     table:'credit_notes',             cols:['id','user_id','client_id','invoice_id','cn_number','issue_date','reason','items','subtotal','tax_rate','tax_amount','total','created_at']},
+  {key:'payables',        table:'supplier_payables',        cols:['id','user_id','purchase_id','due_date','paid_amount','created_at']},
+  {key:'payrollEmployees',table:'payroll_employees',        cols:['id','name','ic','pay_type','rate','created_at']},
+  {key:'payrollSlips',    table:'payroll_slips',            cols:['id','employee_id','employee_name','employee_ic','month','data','net_pay','company_cost','expense_id','saved_at']},
+  {key:'bankTxns',        table:'bank_txns',                cols:['id','txn_date','description','debit','credit','balance','seq','import_key','match_type','match_id','note','user_id','created_at']},
+  {key:'bankMonths',      table:'bank_months',              cols:['month','opening','closing'],pk:'month'},
+  // Kept in the file as a record only. Not written back on restore,
+  // because the database numbers these itself.
+  {key:'auditLog',        table:'audit_log',                cols:['id','user_email','action','description','created_at'],exportOnly:true},
+];
+// Left out on purpose: app_settings (holds the Google AI key) and
+// allowed_emails / profiles (who may sign in). Those are settings, not records.
+
+async function expBkp(){
+  const btn=document.querySelector('[onclick="expBkp()"]');
+  const orig=btn?.innerHTML;
+  if(btn){btn.disabled=true;btn.innerHTML='<span class="spin"></span> Preparing backup...';}
+  try{
+    const b={version:'v7',exportedAt:new Date().toISOString(),appVersion:'v7.3',counts:{},failed:[]};
+    // Read every table fresh from the database (not the screen's copy),
+    // so inactive prices and records the screens don't load are included.
+    const res=await Promise.all(BKP_TABLES.map(t=>fetchAll(t.table,'*',[[t.pk||'id']])));
+    BKP_TABLES.forEach((t,i)=>{
+      const r=res[i];
+      if(r.error){b.failed.push(`${t.table}: ${r.error.message}`);}
+      b[t.key]=r.data||[];
+      b.counts[t.key]=b[t.key].length;
+    });
+    // A table that could not be read must not pass silently as "empty".
+    if(b.failed.length&&!confirm(`Some records could not be read, so this backup would be missing them:\n\n${b.failed.join('\n')}\n\nSave the backup anyway?`))return;
+    const json=JSON.stringify(b,null,2);
+    const u=URL.createObjectURL(new Blob([json],{type:'application/json'}));
+    const a=document.createElement('a');
+    a.href=u;a.download=`LeeAndTY_backup_${today()}.json`;
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(u),2000);
+    localStorage.setItem('lty_last_backup',new Date().toISOString());
+    showBkpStatus();
+    const c=b.counts;
+    toast(`Backup saved — ${c.sales} sales, ${c.invoices} invoices, ${c.payments} payments, ${c.payrollSlips} payslips`,'ok');
+  }catch(e){
+    toast('Backup failed: '+e.message,'err');
+  }finally{
+    if(btn){btn.disabled=false;if(orig)btn.innerHTML=orig;}
+  }
+}
+
+// Turn a backup (any version) into {key: rows[]} with only real table columns.
+function bkpNormalise(b){
+  const pick=(x,cols)=>{const o={};cols.forEach(c=>{if(x[c]!==undefined)o[c]=x[c];});return o;};
+  const out={};
+  BKP_TABLES.forEach(t=>{out[t.key]=(Array.isArray(b[t.key])?b[t.key]:[]).filter(x=>x&&typeof x==='object');});
+  // Old (v6) backups kept invoice lines inside each invoice as "items".
+  if(!out.invoiceItems.length){
+    out.invoiceItems=out.invoices.flatMap(inv=>(Array.isArray(inv.items)?inv.items:[]).map(it=>({...it,invoice_id:it.invoice_id||inv.id})));
+  }
+  // Old field names (v18 and early v6).
+  out.sales=out.sales.map(x=>({...x,entry_date:x.entry_date||x.date,customer_name:x.customer_name??x.customer,notes:x.notes??x.desc??''}));
+  out.purchases=out.purchases.map(x=>({...x,entry_date:x.entry_date||x.date,supplier_name:x.supplier_name??x.supplier??x.from??'',category:x.category||'Purchases - Misc',description:x.description??x.desc??'',receipt_type:x.receipt_type||'Printed Receipt'}));
+  out.expenses=out.expenses.map(x=>({...x,entry_date:x.entry_date||x.date,category:x.category||'Other',description:x.description??x.desc??''}));
+  // Old v6 backups wrote status worked out on screen; the database only takes these.
+  const okSt=['draft','sent','partial','paid','overdue'];
+  out.invoices=out.invoices.map(x=>({...x,status:okSt.includes(x.status)?x.status:'sent'}));
+  BKP_TABLES.forEach(t=>{out[t.key]=out[t.key].map(x=>pick(x,t.cols));});
+  return out;
 }
 
 async function importBackup(input){
@@ -3364,92 +3445,60 @@ async function importBackup(input){
   let b;
   try{b=JSON.parse(await file.text());}
   catch(e){toast('Invalid backup file','err');return;}
+  if(!b||typeof b!=='object'){toast('Invalid backup file','err');return;}
+  const ver=b.version;
+  if(!(ver==='v7'||ver==='v6'||ver===3||ver==='v18')){toast('Unrecognised backup format','err');return;}
 
-  // Detect format
-  const isV6 = b.version==='v6'||b.version===3;
-  const isV18 = b.version==='v18';
-  if(!isV6&&!isV18){toast('Unrecognised backup format','err');return;}
+  const d=bkpNormalise(b);
+  const uid=S.user?.id;
+  // Rows saved by older versions may have no owner; give them the current user.
+  ['prices','sales','purchases','expenses','drafts','invoices'].forEach(k=>{d[k]=d[k].map(x=>({...x,user_id:x.user_id||uid}));});
+  // Older backups held only active products, so some lines may point at a
+  // product that isn't in the file or the app. Keep the line, drop the link.
+  const knownP=new Set([...(S.pAll||[]).map(p=>String(p.id)),...d.prices.map(p=>String(p.id))]);
+  ['saleItems','purchaseItems','invoiceItems'].forEach(k=>{d[k]=d[k].map(x=>(x.product_id&&!knownP.has(String(x.product_id)))?{...x,product_id:null}:x);});
 
-  const sales=b.sales||[];
-  const purchases=b.purchases||[];
-  const saleItems=b.saleItems||[];
-  const purchItems=b.purchaseItems||[];
-  const expenses=b.expenses||[];
-  const prices=b.prices||[];
-  const customers=b.customers||[];
-  const suppliers=b.suppliers||[];
-  const clients=b.clients||[];
-
-  const summary=`${sales.length} sales · ${purchases.length} purchases · ${expenses.length} expenses · ${prices.length} prices`;
-  if(!confirm(`Restore backup from ${b.exportedAt?.split('T')[0]||'unknown date'}?\n\n${summary}\n\nExisting records with the same ID will be skipped (safe to import multiple times).`))return;
+  const n=k=>d[k].length;
+  const summary=[
+    `${n('sales')} sales · ${n('purchases')} purchases · ${n('expenses')} expenses`,
+    `${n('invoices')} invoices · ${n('payments')} payments · ${n('creditNotes')} credit notes`,
+    `${n('payables')} supplier bills · ${n('payrollSlips')} payslips · ${n('bankTxns')} bank lines`,
+    `${n('prices')} products · ${n('customers')+n('clients')+n('suppliers')} customers/clients/suppliers`
+  ].join('\n');
+  const oldNote=(ver==='v7')?'':'\n\nThis is an older backup. It has no credit notes, supplier bills, payroll or bank lines, so none of those will be added.';
+  if(!confirm(`Restore backup from ${b.exportedAt?.split('T')[0]||'unknown date'}?\n\n${summary}${oldNote}\n\nRecords already in the app (same ID) are left as they are, so it's safe to restore the same file twice.`))return;
 
   const btn=document.querySelector('label:has([onchange="importBackup(this)"])');
   const origText=btn?.innerHTML;
-  if(btn){btn.innerHTML='<span class="spin"></span> Importing...';}
-  toast('Importing backup...','ok');
+  if(btn){btn.innerHTML='<span class="spin"></span> Restoring...';}
+  toast('Restoring backup...','ok');
 
-  const uid=S.user?.id;
-
+  const chk=(arr,size)=>{const r=[];for(let i=0;i<arr.length;i+=size)r.push(arr.slice(i,i+size));return r;};
+  const problems=[];
+  // Insert rows that aren't there yet. If a batch is refused, try its rows one
+  // by one so one bad row can't stop the rest, and remember what was refused.
+  async function put(t,rows){
+    for(const c of chk(rows,100)){
+      const{error}=await sb.from(t.table).upsert(c,{onConflict:t.pk||'id',ignoreDuplicates:true});
+      if(!error)continue;
+      for(const row of c){
+        const r=await sb.from(t.table).upsert([row],{onConflict:t.pk||'id',ignoreDuplicates:true});
+        if(r.error)problems.push(`${t.table} ${row[t.pk||'id']}: ${r.error.message}`);
+      }
+    }
+  }
   try{
-    // Helper: chunk array
-    const chk=(arr,n)=>{const r=[];for(let i=0;i<arr.length;i+=n)r.push(arr.slice(i,i+n));return r;};
-
-    // 1. Customers
-    if(customers.length){
-      for(const c of chk(customers,50))
-        await sb.from('market_customers').upsert(c.map(x=>({id:x.id,name:x.name,phone:x.phone||null,address:x.address||null})),{onConflict:'id',ignoreDuplicates:true});
+    for(const t of BKP_TABLES){
+      if(t.exportOnly||!d[t.key].length)continue;
+      await put(t,d[t.key]);
     }
-
-    // 2. Suppliers
-    if(suppliers.length){
-      for(const c of chk(suppliers,50))
-        await sb.from('suppliers').upsert(c.map(x=>({id:x.id,name:x.name,phone:x.phone||null,address:x.address||null})),{onConflict:'id',ignoreDuplicates:true});
-    }
-
-    // 3. Clients
-    if(clients.length){
-      for(const c of chk(clients,50))
-        await sb.from('clients').upsert(c.map(x=>({id:x.id,name:x.name,email:x.email||null,phone:x.phone||null,address:x.address||null})),{onConflict:'id',ignoreDuplicates:true});
-    }
-
-    // 4. Prices
-    if(prices.length){
-      for(const c of chk(prices,50))
-        await sb.from('prices').upsert(c.map(x=>({id:x.id,user_id:x.user_id||uid,name:x.name,unit:x.unit,cost_price:x.cost_price,sell_price:x.sell_price,stock_qty:x.stock_qty||0,track_stock:x.track_stock||false,default_supplier:x.default_supplier||null,active:x.active!==false})),{onConflict:'id',ignoreDuplicates:true});
-    }
-
-    // 5. Sales
-    if(sales.length){
-      for(const c of chk(sales,50))
-        await sb.from('daily_sales').upsert(c.map(x=>({id:x.id,user_id:x.user_id||uid,entry_date:x.entry_date||x.date,customer_name:x.customer_name||x.customer,market_customer_id:x.market_customer_id||null,amount:x.amount,notes:x.notes||x.desc||''})),{onConflict:'id',ignoreDuplicates:true});
-    }
-
-    // 6. Sale items (v6 format)
-    if(saleItems.length){
-      for(const c of chk(saleItems,100))
-        await sb.from('sale_items').upsert(c.map(x=>({id:x.id,sale_id:x.sale_id,name:x.name,uom:x.uom||'',qty:x.qty,unit_price:x.unit_price,total:x.total,sort_order:x.sort_order||0})),{onConflict:'id',ignoreDuplicates:true});
-    }
-
-    // 7. Purchases
-    if(purchases.length){
-      for(const c of chk(purchases,50))
-        await sb.from('daily_purchases').upsert(c.map(x=>({id:x.id,user_id:x.user_id||uid,entry_date:x.entry_date||x.date,supplier_name:x.supplier_name||x.supplier||x.from||'',supplier_id:x.supplier_id||null,amount:x.amount,category:x.category||'Purchases - Misc',description:x.description||x.desc||'',receipt_type:x.receipt_type||'Printed Receipt',notes:x.notes||''})),{onConflict:'id',ignoreDuplicates:true});
-    }
-
-    // 8. Purchase items
-    if(purchItems.length){
-      for(const c of chk(purchItems,100))
-        await sb.from('purchase_items').upsert(c.map(x=>({id:x.id,purchase_id:x.purchase_id,name:x.name,uom:x.uom||'',qty:x.qty,unit_price:x.unit_price,total:x.total,sort_order:x.sort_order||0})),{onConflict:'id',ignoreDuplicates:true});
-    }
-
-    // 9. Expenses
-    if(expenses.length){
-      for(const c of chk(expenses,50))
-        await sb.from('expenses').upsert(c.map(x=>({id:x.id,user_id:x.user_id||uid,entry_date:x.entry_date||x.date,category:x.category||'Other',description:x.description||x.desc||'',amount:x.amount,notes:x.notes||''})),{onConflict:'id',ignoreDuplicates:true});
-    }
-
-    toast(`Restored: ${sales.length} sales, ${purchases.length} purchases, ${prices.length} prices ✅`,'ok');
     await loadAll();rDash();
+    if(problems.length){
+      alert(`Restore finished, but ${problems.length} record${problems.length>1?'s were':' was'} not added:\n\n${problems.slice(0,15).join('\n')}${problems.length>15?`\n…and ${problems.length-15} more`:''}`);
+    }else{
+      toast('Backup restored ✅','ok');
+    }
+    logAct('edit',`Backup restored from ${b.exportedAt?.split('T')[0]||'file'} (${problems.length} not added)`);
   }catch(e){
     toast('Restore error: '+e.message,'err');
   }finally{
